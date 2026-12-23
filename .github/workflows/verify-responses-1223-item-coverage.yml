@@ -1,0 +1,104 @@
+name: Verify Responses tool search
+on:
+  push:
+    branches: ['verify/responses-1223-item-coverage']
+permissions:
+  contents: read
+jobs:
+  stream:
+    if: github.repository == 'po-et/go-openai'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Select exact candidate
+        run: |
+          git switch --detach HEAD^
+          git rev-parse HEAD HEAD:response_stream.go HEAD:response_stream_test.go
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Verify public streaming API with loopback HTTP
+        run: |
+          cat > "$RUNNER_TEMP/probe.go" <<'GO'
+          package main
+          
+          import (
+           "context"
+           "encoding/json"
+           "fmt"
+           "io"
+           "net/http"
+           "net/http/httptest"
+           openai "github.com/sashabaranov/go-openai"
+          )
+          
+          func main(){
+           cases:=[]struct{kind,args string}{
+            {"function_call", `"{\"id\":42}"`}, {"tool_search_call", `{}`},
+            {"tool_search_call", `{"paths":["weather"]}`}, {"tool_search_call", `{"ids":[9007199254740993],"nested":{"name":"a"}}`},
+            {"tool_search_call", `null`}, {"tool_search_call", `"legacy"`},
+           }
+           failures:=0
+           for _,c:=range cases {
+            first:=fmt.Sprintf(`{"type":"response.output_item.done","output_index":1,"sequence_number":3,"item":{"arguments":%s,"id":"ts_x","type":"%s","call_id":"call_1","status":"completed"}}`,c.args,c.kind)
+            srv:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+             var req struct{ Stream bool;Tools []map[string]any }
+             if r.Method!="POST"||r.URL.Path!="/v1/responses"||r.Header.Get("Accept")!="text/event-stream"||json.NewDecoder(r.Body).Decode(&req)!=nil||!req.Stream||len(req.Tools)!=1||req.Tools[0]["type"]!="tool_search"{panic("unexpected request")}
+             w.Header().Set("Content-Type","text/event-stream")
+             fmt.Fprintf(w,"event: response.output_item.done\ndata: %s\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",first)
+            }))
+            config:=openai.DefaultConfig("unused")
+            config.BaseURL=srv.URL+"/v1"
+            stream,err:=openai.NewClientWithConfig(config).CreateResponseStream(context.Background(),openai.CreateResponseRequest{Model:"gpt-5.4",Input:"Find a tool",Tools:[]openai.ResponseTool{{Type:"tool_search"}}})
+            if err!=nil {panic(err)}
+            e,err:=stream.Recv()
+            expected:=c.args
+            if c.args=="null"||c.args[0]=='"'{expected="";if json.Unmarshal([]byte(c.args),&expected)!=nil{panic("test input")}}
+            ok:=err==nil&&e.Item!=nil&&e.Item.Arguments==expected&&e.Item.CallID=="call_1"&&e.Item.Type==c.kind&&e.Item.ID=="ts_x"&&e.OutputIndex==1&&e.SequenceNumber==3&&string(e.Raw)==first
+            next,err2:=stream.Recv()
+            _,end:=stream.Recv()
+            terminal:=err2==nil&&next.Type==openai.ResponseStreamEventCompleted&&end==io.EOF
+            fmt.Printf("WIRE type=%s arguments=%s match=%v terminal=%v err=%v\n",c.kind,c.args,ok,terminal,err)
+            if !ok||!terminal {failures++}
+            stream.Close()
+            srv.Close()
+           }
+           if failures>0 {panic(fmt.Sprintf("%d mismatches",failures))}
+          }
+          GO
+          go run "$RUNNER_TEMP/probe.go"
+      - name: Check regression and controls
+        if: always()
+        run: go test -count=1 -v -run '^(TestCreateResponseStream|TestResponseStream)' .
+      - name: Check diff, vet and race
+        if: always()
+        run: |
+          git diff --check HEAD^ HEAD
+          go vet -stdversion ./...
+          go test -race -covermode=atomic -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | grep -E 'total:|response_stream.go:'
+      - uses: golangci/golangci-lint-action@v9
+        if: always()
+        with:
+          version: v2.14.0
+  compatibility:
+    if: github.repository == 'po-et/go-openai'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: git switch --detach HEAD^ && git rev-parse HEAD
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.18.x'
+          cache: false
+      - run: go test ./...
+ 
